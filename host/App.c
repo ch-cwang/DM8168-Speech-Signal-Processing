@@ -1,6 +1,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
@@ -42,15 +43,8 @@ typedef struct {
   UInt16 lineId;
   UInt32 eventId;
   Char *bufferPtr;
-
-  /* POSIX semaphores for flow control synchronization between threads (POSIX 信号量，用于线程间的流控同步) */
-  sem_t empty_in;
-  sem_t full_out;
-
-  /* Absolute index queue for playback data. Essential for cross-thread anti-tearing (播放数据的绝对索引队列，跨线程传输必须依赖它防乱序) */
-  UInt16 play_idx_queue[INDEX_Q_SIZE];
-  UInt play_q_head;
-  UInt play_q_tail;
+  shm_ctrl_t *ctrl;
+  Char *audioBase;
 } App_Module;
 
 static App_Module Module;
@@ -68,6 +62,24 @@ static Void App_notifyCB(UInt16 procId, UInt16 lineId, UInt32 eventId, UArg arg,
 void *thread_record(void *arg);
 void *thread_play(void *arg);
 
+static int App_pop_block(spsc_ring_t *ring, UInt32 *index) {
+  while (g_running) {
+    if (ring_pop(ring, index) == 0)
+      return 0;
+    sched_yield();
+  }
+  return -1;
+}
+
+static int App_push_block(spsc_ring_t *ring, UInt32 index) {
+  while (g_running) {
+    if (ring_push(ring, index) == 0)
+      return 0;
+    sched_yield();
+  }
+  return -1;
+}
+
 /**
  * @brief Industrial-grade ALSA hardware and software parameter configuration
  *        (工业级 ALSA 硬件与软件参数配置函数)
@@ -83,12 +95,12 @@ int setup_alsa(snd_pcm_t **handle, snd_pcm_stream_t stream) {
 
   /* 核心音质定义 */
   unsigned int val =
-      16000;   // 采样率 16000Hz（为降低 DSP 卷积算力、避免实时欠载）
+      44100;   // 采样率 44100Hz（与原始 HRIR 一致）
   int dir = 0; // 存放配置时的方向指示 (0 表示精确匹配，无上下浮动)
 
   /* 核心流控参数定义 */
   snd_pcm_uframes_t frames =
-      PERIOD_FRAMES; // 设定“中断周期(Period)”：声卡每处理完 960 帧 (20ms)
+      PERIOD_FRAMES; // ALSA period：每块 1024 帧，44.1 kHz 下约 23.2 ms
                      // 触发一次中断，通知 ARM 搬数据
 
   /* 将硬件底层的 DMA 环形缓冲总池子放大到 6 个周期 (即 6 * 20ms = 120ms)。
@@ -123,14 +135,15 @@ int setup_alsa(snd_pcm_t **handle, snd_pcm_stream_t stream) {
   snd_pcm_hw_params_set_format(*handle, params,
                                SND_PCM_FORMAT_S16_LE);
 
-  /* 设定物理声道数：2 (双声道立体声) */
-  snd_pcm_hw_params_set_channels(*handle, params, 2);
+  /* 声道数：录音单声道，播放立体声 */
+  snd_pcm_hw_params_set_channels(
+      *handle, params,
+      (stream == SND_PCM_STREAM_CAPTURE) ? CHANNELS_REC : CHANNELS_PLAY);
 
-  /* 设定采样率 (将前面定义的 16000 注入)。使用 _near 是因为如果声卡死活不支持
-   * 16k，它会选一个最接近的以防直接崩溃 */
+  /* 设定采样率。_near 允许声卡选择最接近 44.1 kHz 的支持值。 */
   snd_pcm_hw_params_set_rate_near(*handle, params, &val, &dir);
 
-  /* 设定中断周期大小 (960帧)，控制声卡打断 CPU 的频率 */
+  /* 设定中断周期大小（1024 帧）。 */
   snd_pcm_hw_params_set_period_size_near(*handle, params, &frames,
                                          &dir);
 
@@ -162,13 +175,13 @@ int setup_alsa(snd_pcm_t **handle, snd_pcm_stream_t stream) {
        由于第一块数据刚到，第二块还在 DSP
        里算，声卡会瞬间把第一块播完然后立刻发生 Underrun 报错！
        设置这行，等于警告 ALSA 内核引擎：
-       “在我往缓冲区里填满 3 个周期 (3 * 960 = 2880帧) 的数据之前，底层的 DMA
+       “在我往缓冲区里填满 3 个周期（3 * 1024 帧）的数据之前，底层的 DMA
        绝对不允许启动喇叭！”
        这样就能强制积攒出一个巨大的抗抖动水库，彻底扼杀冷启动破音。 */
     snd_pcm_sw_params_set_start_threshold(*handle, swparams,
                                           frames * 3);
 
-    /* 设定最小唤醒水位线：只要硬件缓冲区里腾出哪怕 1 个周期 (960帧)
+    /* 设定最小唤醒水位线：只要硬件缓冲区里腾出哪怕 1 个周期
        的空闲空间， ALSA 就应该立刻唤醒被阻塞的 writei
        线程去填补数据。保证填水足够积极。 */
     snd_pcm_sw_params_set_avail_min(*handle, swparams, frames);
@@ -184,6 +197,7 @@ int setup_alsa(snd_pcm_t **handle, snd_pcm_stream_t stream) {
 Int App_create(UInt16 remoteProcId) {
   Int status;
   IHeap_Handle heap;
+  UInt32 i;
 
   memset(&Module, 0, sizeof(App_Module));
   Module.lineId = SystemCfg_LineId;
@@ -191,12 +205,6 @@ Int App_create(UInt16 remoteProcId) {
   Module.remoteProcId = remoteProcId;
 
   sem_init(&Module.eventQueue.semH, 0, 0);
-
-  /* 录音端作为系统的源头，初始拥有全部 (BLOCK_COUNT) 的录音额度 */
-  sem_init(&Module.empty_in, 0, BLOCK_COUNT);
-
-  /* 播放端作为系统的末端，初始必须被锁死(0)，等待 DSP 处理完数据来唤醒 */
-  sem_init(&Module.full_out, 0, 0);
 
   Notify_registerEvent(Module.remoteProcId, Module.lineId, Module.eventId,
                        App_notifyCB, (UArg)&Module);
@@ -210,7 +218,24 @@ Int App_create(UInt16 remoteProcId) {
 
   /* 从多核共享空间中申请大块物理连续内存 */
   heap = (IHeap_Handle)SharedRegion_getHeap(SHARED_REGION_1);
-  Module.bufferPtr = (Char *)Memory_calloc(heap, FULL_BUFFER_SIZE, 0, NULL);
+  Module.bufferPtr = (Char *)Memory_calloc(
+      heap, SHM_CTRL_SIZE + FULL_BUFFER_SIZE, 0, NULL);
+  if (!Module.bufferPtr)
+    return -1;
+
+  Module.ctrl = (shm_ctrl_t *)Module.bufferPtr;
+  Module.audioBase = Module.bufferPtr + SHM_CTRL_SIZE;
+
+  ring_init(&Module.ctrl->rec_ready);
+  ring_init(&Module.ctrl->play_done);
+  ring_init(&Module.ctrl->play_ready);
+  ring_init(&Module.ctrl->rec_done);
+  Module.ctrl->shutdown = 0;
+
+  for (i = 0; i < BLOCK_COUNT; i++) {
+    ring_push(&Module.ctrl->rec_done, i);
+    ring_push(&Module.ctrl->play_done, i);
+  }
 
   return 0;
 }
@@ -238,6 +263,7 @@ Int App_exec() {
       "\n>>> System running perfectly. Press [ENTER] to exit smoothly <<<\n");
   getchar();
   g_running = 0; /* 标志置 0，各子线程看到后会自动退出 while 循环 */
+  Module.ctrl->shutdown = 1;
 
   /* 【核心退场机制】：强制击穿底层的 DMA 搬运与硬件阻塞。
      若不 drop，ALSA API 会死死卡在系统内核空间，连 pthread_join
@@ -246,10 +272,6 @@ Int App_exec() {
     snd_pcm_drop(handle_cap);
   if (handle_play)
     snd_pcm_drop(handle_play);
-
-  /* 强行解开死等令牌的线程，让它们能跑出循环并顺利终结 */
-  sem_post(&Module.empty_in);
-  sem_post(&Module.full_out);
 
   /* 回收线程 */
   pthread_join(tid_record, NULL);
@@ -271,25 +293,27 @@ Int App_exec() {
  * @return NULL
  */
 void *thread_record(void *arg) {
-  int tx_write_idx = 0;
-  char *tx_base = Module.bufferPtr;
+  UInt32 tx_write_idx;
+  char *tx_base = Module.audioBase;
+  (void)arg;
 
-  if (setup_alsa(&handle_cap, SND_PCM_STREAM_CAPTURE) < 0)
+  if (setup_alsa(&handle_cap, SND_PCM_STREAM_CAPTURE) < 0) {
+    g_running = 0;
     return NULL;
+  }
 
   while (g_running) {
-    sem_wait(&Module.empty_in);
-    if (!g_running)
+    if (App_pop_block(&Module.ctrl->rec_done, &tx_write_idx) != 0)
       break;
 
-    /* 防撕裂机制的核心：即使由于抖动导致 ALSA 一次给不出完整的 960 帧，
+    /* 防撕裂机制的核心：即使由于抖动导致 ALSA 一次给不出完整的 1024 帧，
        我们也利用 offset 将残余帧强制拼装，坚决不把残缺的碎数据发给 DSP。*/
     int frames_left = PERIOD_FRAMES;
     int offset = 0;
 
     while (frames_left > 0 && g_running) {
       int rc = snd_pcm_readi(handle_cap,
-                             tx_base + (tx_write_idx * BLOCK_SIZE) + offset,
+                             tx_base + (tx_write_idx * BLOCK_SIZE_MONO) + offset,
                              frames_left);
       if (rc < 0) { /* 捕捉到底层错误 (如 Overrun) */
         if (!g_running)
@@ -304,22 +328,16 @@ void *thread_record(void *arg) {
           break; /* 声卡拔出等硬件级断绝，只能跳出 */
       } else {
         frames_left -= rc;              /* 扣除已成功获取的帧数 */
-        offset += rc * BYTES_PER_FRAME; /* 将写入游标后移，准备下次拼装 */
+        offset += rc * BYTES_PER_REC_FRAME; /* 将写入游标后移，准备下次拼装 */
       }
     }
 
     if (!g_running)
       break;
 
-    /* 数据准备就绪，包含指令头和分配到的内存块绝对 Index，触发 IPC 中断 */
-    /* 增加重试与微秒级休眠机制，防止底层 IPC 硬件队列满时触发 CPU 忙等死锁 */
-    UInt32 payload = (CMD_APP_TO_SERVER_DATA_READY << 16) | tx_write_idx;
-    while (Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
-                            payload, TRUE) < 0) {
-      usleep(100);
-    }
-
-    tx_write_idx = (tx_write_idx + 1) % BLOCK_COUNT;
+    /* 只发布块索引；PCM 数据已经位于共享块中。 */
+    if (App_push_block(&Module.ctrl->rec_ready, tx_write_idx) != 0)
+      break;
   }
 
   return NULL;
@@ -332,27 +350,26 @@ void *thread_record(void *arg) {
  * @return NULL
  */
 void *thread_play(void *arg) {
-  char *rx_base = Module.bufferPtr + HALF_BUFFER_SIZE;
+  char *rx_base = Module.audioBase + REC_HALF_SIZE;
+  (void)arg;
 
-  if (setup_alsa(&handle_play, SND_PCM_STREAM_PLAYBACK) < 0)
+  if (setup_alsa(&handle_play, SND_PCM_STREAM_PLAYBACK) < 0) {
+    g_running = 0;
     return NULL;
+  }
 
   while (g_running) {
-    sem_wait(&Module.full_out);
-    if (!g_running)
+    UInt32 rx_read_idx;
+    if (App_pop_block(&Module.ctrl->play_ready, &rx_read_idx) != 0)
       break;
 
-    /* 提取 DSP 加工好的目标数据块 Index */
-    UInt16 rx_read_idx = Module.play_idx_queue[Module.play_q_tail];
-    Module.play_q_tail = (Module.play_q_tail + 1) % INDEX_Q_SIZE;
-
-    /* 同样开启防撕裂拼装写出，保证 960 帧全部完整塞入扬声器 */
+    /* 同样开启防撕裂拼装写出，保证 1024 帧全部完整塞入扬声器 */
     int frames_left = PERIOD_FRAMES;
     int offset = 0;
 
     while (frames_left > 0 && g_running) {
       int rc = snd_pcm_writei(handle_play,
-                              rx_base + (rx_read_idx * BLOCK_SIZE) + offset,
+                              rx_base + (rx_read_idx * BLOCK_SIZE_STEREO) + offset,
                               frames_left);
       if (rc < 0) { /* 捕捉到底层错误 (如 Underrun) */
         if (!g_running)
@@ -366,20 +383,16 @@ void *thread_play(void *arg) {
           break;
       } else {
         frames_left -= rc;
-        offset += rc * BYTES_PER_FRAME;
+        offset += rc * BYTES_PER_PLAY_FRAME;
       }
     }
 
     if (!g_running)
       break;
 
-    /* 通知 DSP 这块内存已经播完听响了，你可以随意覆写了 */
-    /* 增加重试与微秒级休眠机制，防止底层 IPC 硬件队列满时触发 CPU 忙等死锁 */
-    UInt32 payload = (CMD_APP_TO_SERVER_PLAY_DONE << 16) | rx_read_idx;
-    while (Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
-                            payload, TRUE) < 0) {
-      usleep(100);
-    }
+    /* 播放完成，归还输出块所有权。 */
+    if (App_push_block(&Module.ctrl->play_done, rx_read_idx) != 0)
+      break;
   }
 
   return NULL;
@@ -397,20 +410,9 @@ void *thread_play(void *arg) {
 Void App_notifyCB(UInt16 procId, UInt16 lineId, UInt32 eventId, UArg arg,
                   UInt32 payload) {
   App_Module *module = (App_Module *)arg;
-  UInt16 cmd = (payload >> 16) & 0xFFFF;
-  UInt16 index = payload & 0xFFFF;
-
-  if (cmd == CMD_SERVER_TO_APP_RECORD_DONE) {
-    /* DSP 处理完毕，归还一个空位令牌供录制线程使用 */
-    sem_post(&module->empty_in);
-    return;
-  } else if (cmd == CMD_SERVER_TO_APP_DATA_READY) {
-    /* DSP 算好了新数据：将数据的地址索引塞入防护队列，并发令牌叫醒播放线程 */
-    module->play_idx_queue[module->play_q_head] = index;
-    module->play_q_head = (module->play_q_head + 1) % INDEX_Q_SIZE;
-    sem_post(&module->full_out);
-    return;
-  }
+  (void)procId;
+  (void)lineId;
+  (void)eventId;
 
   if (payload == APP_CMD_NOP)
     return;
@@ -446,18 +448,18 @@ Int App_delete() {
   Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
                    APP_CMD_SHUTDOWN, TRUE);
   event = App_waitForEvent(&Module.eventQueue);
+  if (event != APP_CMD_SHUTDOWN_ACK)
+    status = -1;
 
   /* 归还共享内存给 Linux 操作系统 */
   heap = (IHeap_Handle)SharedRegion_getHeap(SHARED_REGION_1);
-  Memory_free(heap, Module.bufferPtr, FULL_BUFFER_SIZE);
+  Memory_free(heap, Module.bufferPtr, SHM_CTRL_SIZE + FULL_BUFFER_SIZE);
 
   /* 注销 IPC 回调钩子，解除绑定 */
   Notify_unregisterEvent(Module.remoteProcId, Module.lineId, Module.eventId,
                          App_notifyCB, (UArg)&Module);
 
   /* 摧毁所有流控设施 */
-  sem_destroy(&Module.empty_in);
-  sem_destroy(&Module.full_out);
   sem_destroy(&Module.eventQueue.semH);
 
   return status;

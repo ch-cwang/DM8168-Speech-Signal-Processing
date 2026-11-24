@@ -31,7 +31,7 @@ EOF
     echo "配置成功！"
     echo "请运行您的音频测试（例如 ./run.sh）。"
     echo "测试结束后，音频输出波形将会自动无损保存至: $OUTPUT_FILE"
-    echo "您可使用 Audacity 导入该 Raw Data 文件进行验证 (16-bit PCM, Little-endian, 48000Hz, 2 Channels)。"
+    echo "您可使用 Audacity 导入该 Raw Data 文件进行验证 (16-bit PCM, Little-endian, 44100Hz, 2 Channels)。"
 
 elif [ "$1" = "off" ]; then
     echo "关闭 ALSA 旁路抓包模式..."

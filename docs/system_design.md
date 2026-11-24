@@ -2,7 +2,7 @@
 
 ## 1. 架构概述
 
-系统采用非对称多核（AMP）架构。ARM Cortex-A8 运行 Linux，负责系统调度、ALSA 驱动与生命周期管理；DSP C674x 运行 SYS/BIOS，负责实时音频处理。两核通过 SysLink IPC（Notify + SharedRegion）通信。
+系统采用非对称多核（AMP）架构。ARM Cortex-A8 运行 Linux，负责系统调度、ALSA 驱动与生命周期管理；DSP C674x 运行 SYS/BIOS，负责实时空间音效处理。PCM 数据通过 SharedRegion 共享，块索引通过无锁 SPSC 环形队列传递；Notify 只处理启动、握手和关机等控制事件。
 
 ```
 外部音频编解码器 (ADC/DAC)
@@ -11,15 +11,15 @@
 ARM Cortex-A8 (Linux)
   main_host.c / App.c
   录制线程 · 播放线程
-        │  Notify / SharedRegion
+        │  SharedRegion + SPSC queues
         ▼
-共享内存 SR1 (153600 字节)
-  TX 录制区 (76800 字节) · RX 播放区 (76800 字节)
+共享内存 SR1
+  SPSC 控制块 · TX 录制区 · RX 播放区
         ▲
-        │  Notify / SharedRegion
+        │  SharedRegion + SPSC queues
 DSP C674x (SYS/BIOS)
   main_dsp.c / Server.c
-  音频处理任务
+  无锁消费循环 + Q15 双耳 FIR
 ```
 
 ## 2. 模块设计
@@ -27,46 +27,50 @@ DSP C674x (SYS/BIOS)
 ### 2.1 Host（ARM / Linux）
 
 - `main_host.c`：SysLink 初始化、加载并启动 DSP、生命周期管理。
-- `App.c`：ALSA 参数配置、录制/播放线程、共享内存索引与信号量流控。
+- `App.c`：ALSA 参数配置、录制/播放线程、无锁块索引流控。
 
 ### 2.2 DSP（SYS/BIOS）
 
 - `main_dsp.c`：BIOS 启动、IPC 启动与核间连接。
-- `Server.c`：音频处理主循环，监听中断、取数、处理、写回。
+- `Server.c`：无锁消费循环、空间音效处理、结果写回和块归还。
 - `Dsp.cfg`：配置 SharedRegion、多核名称、缓存与内存映射。
 
 ### 2.3 共享内存
 
-在 SharedRegion SR1 中申请 153600 字节，分为 TX 录制区（76800 字节）与 RX 播放区（76800 字节）。
+在 SharedRegion SR1 中申请“SPSC 控制块 + TX/RX 音频区”。控制块位于区域起始位置，音频区从 `SHM_CTRL_SIZE` 偏移处开始，以保持块地址对齐。
+
+当前阶段的 HRIR 仍使用工程默认链接位置，不启用 OCMC 或其它冷热分层段。
 
 ## 3. 内存布局与环形缓冲
 
 | 参数 | 值 |
 |------|----|
-| 采样率 | 48000 Hz |
-| 声道 | 2（Stereo） |
+| 采样率 | 44100 Hz |
+| 声道 | 采集 1，播放 2 |
 | 位深 | 16 bit（S16_LE） |
-| 每帧字节数 | 4 |
-| 周期帧数 `PERIOD_FRAMES` | 960（20 ms） |
-| 块大小 `BLOCK_SIZE` | 3840 字节 |
+| 采集/播放每帧字节数 | 2 / 4 |
+| 周期帧数 `PERIOD_FRAMES` | 1024（约 23.2 ms） |
+| 录音块 `BLOCK_SIZE_MONO` | 2048 字节 |
+| 播放块 `BLOCK_SIZE_STEREO` | 4096 字节 |
 | 块数 `BLOCK_COUNT` | 20 |
-| 单区大小 `HALF_BUFFER_SIZE` | 76800 字节 |
-| 总大小 `FULL_BUFFER_SIZE` | 153600 字节（150 KiB） |
+| 录音区 `REC_HALF_SIZE` | 40960 字节 |
+| 播放区 `PLAY_HALF_SIZE` | 81920 字节 |
+| 音频区总大小 `FULL_BUFFER_SIZE` | 122880 字节 |
 
-TX 与 RX 各含 20 个 3840 字节的块，通过绝对索引（0～19）在核间传递所有权。
+TX 与 RX 各含 20 个块，通过绝对索引（0～19）在核间传递所有权。
 
 ## 4. IPC 协议
 
-Notify 载荷为 32 位：高 16 位为命令，低 16 位为块索引。
+### 4.1 数据面：SPSC 环形队列
 
-### 4.1 数据流命令
+| 队列 | 生产者 | 消费者 | 含义 |
+|---|---|---|---|
+| `rec_ready` | ARM | DSP | 录音块已写入 |
+| `play_done` | ARM | DSP | 播放块已释放，可复用 |
+| `play_ready` | DSP | ARM | 处理结果已写入 |
+| `rec_done` | DSP | ARM | 录音块已消费，可复用 |
 
-| 命令 | 值 | 含义 |
-|------|----|------|
-| CMD_APP_TO_SERVER_DATA_READY | 0x0001 | ARM 采集完成，交 DSP 处理 |
-| CMD_APP_TO_SERVER_PLAY_DONE | 0x0002 | ARM 播放完成，块可复用 |
-| CMD_SERVER_TO_APP_DATA_READY | 0x0003 | DSP 处理完成，通知 ARM 播放 |
-| CMD_SERVER_TO_APP_RECORD_DONE | 0x0004 | DSP 消费完录制块，归还 ARM |
+每条队列只有一个生产者和一个消费者。生产者先写数据槽，再执行内存屏障并推进 `tail`；消费者读取槽位后推进 `head`。
 
 ### 4.2 控制命令
 
@@ -79,31 +83,30 @@ Notify 载荷为 32 位：高 16 位为命令，低 16 位为块索引。
 | APP_CMD_SHUTDOWN | 0x40000000 | 请求退出 |
 | APP_CMD_SHUTDOWN_ACK | 0x50000000 | 退出确认 |
 
-共享内存指针通过两次 16 位传输（`APP_SPTR_LADDR` / `APP_SPTR_HADDR`）完成握手。
+共享内存指针通过两次 16 位传输（`APP_SPTR_LADDR` / `APP_SPTR_HADDR`）完成握手。Notify 不再承载每个 PCM 块的索引。
 
-## 5. 数据流（20 ms 周期）
+## 5. 数据流（约 23.2 ms 周期）
 
-1. ARM 录制线程读满 960 帧，写入 TX 区索引 N，发送 `DATA_READY(N)`。
-2. DSP 收到中断，从 TX 区读取块 N，执行处理（当前为 `memcpy`），结果写入 RX 区索引 N，发送 `RECORD_DONE(N)` 与 `DATA_READY(N)`。
-3. ARM 播放线程收到 `DATA_READY(N)`，从 RX 区读取块 N，写入 DAC，发送 `PLAY_DONE(N)`。
-4. DSP 收到 `PLAY_DONE(N)`，归还块 N 供下一轮使用。
+1. ARM 从 `rec_done` 取得空闲录音块，读满 1024 帧后压入 `rec_ready`。
+2. DSP 从 `rec_ready` 取得录音块索引，并从 `play_done` 取得空闲播放块。
+3. DSP 对共享 TX 块执行左右耳 512 阶流式 FIR，把立体声结果写入 RX 块。
+4. DSP 把录音块索引压入 `rec_done`，把播放块索引压入 `play_ready`。
+5. ARM 从 `play_ready` 取得输出块，写入 ALSA，之后把索引压入 `play_done`。
 
 ## 6. 线程与流控
 
 ARM 端包含三个线程：
 
 - Main 线程：初始化与退出控制。
-- Record 线程：生产者，受 `empty_in` 信号量约束（初始值 20）。
-- Play 线程：消费者，受 `full_out` 信号量约束（初始值 0）。
+- Record 线程：从 `rec_done` 取得录音块，处理后压入 `rec_ready`。
+- Play 线程：从 `play_ready` 取得输出块，播放后压入 `play_done`。
 
-DSP 端包含一个音频处理任务，受 `full_in`（初始值 0）与 `empty_out`（初始值 20）约束。
-
-两组信号量保持守恒：`empty_in + full_in = 20`，`empty_out + full_out = 20`。
+DSP 端无锁消费循环从 `rec_ready`/`play_done` 取索引，处理完成后压入 `rec_done`/`play_ready`。队列满或空时分别让出 CPU，不进入互斥锁临界区。
 
 ## 7. ALSA 流控与抗撕裂
 
-- 播放启动阈值 `start_threshold = 3 × 960`，`avail_min = 960`。
-- 读写采用偏移量（offset）拼装循环，残缺数据强制拼满 960 帧后才发送。
+- 播放启动阈值 `start_threshold = 3 × 1024`，`avail_min = 1024`。
+- 读写采用偏移量（offset）拼装循环，残缺数据强制拼满 1024 帧后才发送。
 - 出错时调用 `snd_pcm_recover` 恢复底层指针。
 
 ## 8. 启动与退出
@@ -118,6 +121,6 @@ DSP 端包含一个音频处理任务，受 `full_in`（初始值 0）与 `empty
 ### 8.2 退出
 
 1. ARM 调用 `snd_pcm_drop` 打断阻塞中的 ALSA 读写。
-2. ARM 调用 `sem_post` 唤醒录制/播放线程，线程退出循环。
+2. ARM 设置运行标志并调用 `snd_pcm_drop`，使录制/播放线程退出循环。
 3. ARM 发送 `APP_CMD_SHUTDOWN`，DSP 收到后退出处理循环并回复 `APP_CMD_SHUTDOWN_ACK`。
-4. ARM 注销 Notify 回调，释放共享内存与信号量。
+4. ARM 注销 Notify 回调，释放共享内存与控制事件信号量。

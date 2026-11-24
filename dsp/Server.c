@@ -42,29 +42,6 @@ typedef struct {
   UInt16 remoteProcId;
   UInt16 lineId;
   UInt32 eventId;
-
-  /*
-   * 流控信号量：
-   * full_in: 记录当前有多少块“填满录音数据”的内存可以供 DSP 处理
-   * empty_out: 记录当前有多少块“空闲”的内存可以供 DSP 写入播放数据
-   */
-  Semaphore_Struct full_in_obj;
-  Semaphore_Handle full_in;
-  Semaphore_Struct empty_out_obj;
-  Semaphore_Handle empty_out;
-
-  /*
-   * 绝对 Index 队列：防止中断乱序导致内存读写错位
-   * tx_ready_idx_queue: 存放准备好的录音数据块索引
-   * rx_empty_idx_queue: 存放可用于写入播放数据的空闲块索引
-   */
-  UInt16 tx_ready_idx_queue[INDEX_Q_SIZE];
-  UInt tx_q_head;
-  UInt tx_q_tail;
-
-  UInt16 rx_empty_idx_queue[INDEX_Q_SIZE];
-  UInt rx_q_head;
-  UInt rx_q_tail;
 } Server_Module;
 
 Registry_Desc Registry_CURDESC;
@@ -77,74 +54,81 @@ static volatile Int g_running = 1;
 /* ===================== 空间音效处理（Q15 定点 + 流式 FIR） ===================== */
 
 /*
- * 状态与工作缓冲均为静态存储，避免占用 Task 栈（Dsp.cfg 里 Task 栈只有 4KB）。
- * 历史缓冲保存上一块末尾 HRIR_HIST 个样本，即流式卷积的“重叠”部分。
+ * inbuf 的前 HRIR_HIST 个样本来自上一块末尾，后面接当前块。
+ * 这样每个输出点都执行固定 512 点正向内积，避免逐点拆成“当前块/历史”
+ * 两个长度变化的循环。
  */
-static short hist_L[HRIR_HIST];
-static short hist_R[HRIR_HIST];
-static short cur_L[PERIOD_FRAMES];
-static short cur_R[PERIOD_FRAMES];
+#pragma DATA_ALIGN(inbuf, 8)
+static short inbuf[HRIR_HIST + PERIOD_FRAMES];
+
+#pragma DATA_ALIGN(hflip_L, 8)
+static short hflip_L[HRIR_LEN];
+#pragma DATA_ALIGN(hflip_R, 8)
+static short hflip_R[HRIR_LEN];
+
+#pragma DATA_ALIGN(out_L, 8)
 static short out_L[PERIOD_FRAMES];
+#pragma DATA_ALIGN(out_R, 8)
 static short out_R[PERIOD_FRAMES];
 
-/*
- * Q30 -> Q15 饱和截断。
- * 注意：C674x 的 long 是 40 位，正好对应原生 40 位 MAC 累加器，
- * 比 int(32 位) 安全、比 long long(64 位) 快（后者要软件模拟）。
- */
+static int spatial_ready = 0;
+
+/* C674x 的 long 为 40 位，可安全容纳 512 阶 Q15 乘积累加。 */
 static short sat16(long acc) {
   long q = acc >> 15;
-  if (q > 32767) return 32767;
-  if (q < -32768) return -32768;
+  if (q > 32767)
+    return 32767;
+  if (q < -32768)
+    return -32768;
   return (short)q;
 }
 
-/*
- * 流式 FIR：对单声道做「历史 + 当前块」的卷积，输出长度与当前块相同。
- *   cur  : 当前块的该声道样本（PERIOD_FRAMES 个，Q15）
- *   h    : HRIR 系数（HRIR_LEN 个，Q15，自然序）
- *   out  : 输出（PERIOD_FRAMES 个，Q15）
- *   hist : 历史缓冲（HRIR_HIST 个，处理后被更新）
- */
-static void fir_stream(const short *cur, const short *h,
-                       short *out, short *hist) {
-  int j, k;
-  for (j = 0; j < PERIOD_FRAMES; j++) {
-    long acc = 0;                                    /* Q30 累加器（40 位） */
-    int k1 = (j < HRIR_LEN) ? j : (HRIR_LEN - 1);     /* min(j, 511) */
-
-    /* 当前块部分：j - k >= 0 */
-    for (k = 0; k <= k1; k++)
-      acc += (int)h[k] * (int)cur[j - k];
-
-    /* 历史部分：j - k < 0 */
-    for (k = k1 + 1; k < HRIR_LEN; k++)
-      acc += (int)h[k] * (int)hist[j - k + HRIR_HIST];
-
-    out[j] = sat16(acc);                              /* Q30 -> Q15 饱和 */
+static void spatial_init(void) {
+  int i;
+  for (i = 0; i < HRIR_LEN; i++) {
+    hflip_L[i] = hrir_L[HRIR_LEN - 1 - i];
+    hflip_R[i] = hrir_R[HRIR_LEN - 1 - i];
   }
-  /* 更新历史：保留当前块末尾 HRIR_HIST 个样本，供下一块使用 */
-  memcpy(hist, cur + (PERIOD_FRAMES - HRIR_HIST),
-         HRIR_HIST * sizeof(short));
+  memset(inbuf, 0, sizeof(inbuf));
+  spatial_ready = 1;
 }
 
 /*
- * 空间音效处理：左右声道分离 -> 分别与左右 HRIR 卷积 -> 合并。
- *   in  : 交织立体声输入（L R L R ...，共 PERIOD_FRAMES 帧）
- *   out : 交织立体声输出
+ * 单声道输入分别与左右耳 HRIR 做流式卷积，并输出交织立体声。
  */
 static void process_spatial(const short *in, short *out) {
-  int j;
+  int j, i;
+
+  if (!spatial_ready)
+    spatial_init();
+
+  memcpy(&inbuf[HRIR_HIST], in, PERIOD_FRAMES * sizeof(short));
+
   for (j = 0; j < PERIOD_FRAMES; j++) {
-    cur_L[j] = in[2 * j];
-    cur_R[j] = in[2 * j + 1];
+    long accL = 0;
+    long accR = 0;
+
+#if HRIR_LEN == 512
+#pragma MUST_ITERATE(512, 512, 8)
+#endif
+#pragma UNROLL(4)
+    for (i = 0; i < HRIR_LEN; i++) {
+      int x = (int)inbuf[j + i];
+      accL += x * (int)hflip_L[i];
+      accR += x * (int)hflip_R[i];
+    }
+
+    out_L[j] = sat16(accL);
+    out_R[j] = sat16(accR);
   }
-  fir_stream(cur_L, hrir_L, out_L, hist_L);
-  fir_stream(cur_R, hrir_R, out_R, hist_R);
+
   for (j = 0; j < PERIOD_FRAMES; j++) {
-    out[2 * j]     = out_L[j];
+    out[2 * j] = out_L[j];
     out[2 * j + 1] = out_R[j];
   }
+
+  /* 固化本块末尾，作为下一块的历史。 */
+  memcpy(inbuf, &inbuf[PERIOD_FRAMES], HRIR_HIST * sizeof(short));
 }
 
 /* ============================================================================= */
@@ -177,7 +161,6 @@ Void Server_exit(Void) {
 Int Server_create(UInt16 remoteProcId) {
   Int status = 0;
   Semaphore_Params semParams;
-  int i;
 
   memset(&Module, 0, sizeof(Server_Module));
   Module.lineId = SystemCfg_LineId;
@@ -190,23 +173,6 @@ Int Server_create(UInt16 remoteProcId) {
 
   Semaphore_construct(&Module.eventQueue.semObj, 0, &semParams);
   Module.eventQueue.semH = Semaphore_handle(&Module.eventQueue.semObj);
-
-  /* 刚启动时，没有任何数据可供处理，full_in 初始值为 0 */
-  Semaphore_construct(&Module.full_in_obj, 0, &semParams);
-  Module.full_in = Semaphore_handle(&Module.full_in_obj);
-
-  /* 刚启动时，播放区完全空闲，赋予 DSP 全部 (BLOCK_COUNT) 的写入额度 */
-  Semaphore_construct(&Module.empty_out_obj, BLOCK_COUNT, &semParams);
-  Module.empty_out = Semaphore_handle(&Module.empty_out_obj);
-
-  /* 【极度关键】：既然给了 BLOCK_COUNT
-     个写出额度，就必须预先填入对应的空闲车位号 (Index)， 否则 DSP
-     第一次写出时就会取到随机垃圾值，导致覆盖未知物理内存！ */
-  for (i = 0; i < BLOCK_COUNT; i++) {
-    Module.rx_empty_idx_queue[i] = i;
-  }
-  Module.rx_q_head = BLOCK_COUNT % INDEX_Q_SIZE;
-  Module.rx_q_tail = 0;
 
   /* 注册 IPC 中断回调，并不断尝试与 Host 握手，直到 Host 响应 NOP */
   Notify_registerEvent(Module.remoteProcId, Module.lineId, Module.eventId,
@@ -229,6 +195,7 @@ Int Server_create(UInt16 remoteProcId) {
 Int Server_exec() {
   SharedRegion_SRPtr sharedBufferPtr = 0;
   UInt32 event;
+  shm_ctrl_t *ctrl;
   Char *tx_base;
   Char *rx_base;
 
@@ -243,49 +210,43 @@ Int Server_exec() {
   Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
                    APP_SPTR_ADDR_ACK, TRUE);
 
-  /* 将 SRPtr 转换为 DSP 本地可用的物理地址指针 */
-  tx_base = SharedRegion_getPtr(sharedBufferPtr);
-  rx_base = tx_base + HALF_BUFFER_SIZE; /* 播放区在内存后半段 */
+  /* SR1 起始位置是控制块，音频区紧跟其后。 */
+  ctrl = (shm_ctrl_t *)SharedRegion_getPtr(sharedBufferPtr);
+  tx_base = (Char *)ctrl + SHM_CTRL_SIZE;
+  rx_base = tx_base + REC_HALF_SIZE; /* 播放区在录音区之后 */
 
   /* 只要未收到关机命令，就一直循环处理 */
   while (g_running) {
-    /* 1. 等待 Host 发来装满音频的录音块 */
-    Semaphore_pend(Module.full_in, BIOS_WAIT_FOREVER);
-    if (!g_running) break;
+    UInt32 active_rx_idx;
+    UInt32 active_tx_idx;
+    char *read_ptr;
+    char *write_ptr;
 
-    /* 提取真实数据所在的绝对索引和内存指针 */
-    UInt16 active_rx_idx = Module.tx_ready_idx_queue[Module.tx_q_tail];
-    Module.tx_q_tail = (Module.tx_q_tail + 1) % INDEX_Q_SIZE;
-    char *read_ptr = tx_base + (active_rx_idx * BLOCK_SIZE);
-
-    /* 2. 等待播放区腾出空闲的数据块 */
-    Semaphore_pend(Module.empty_out, BIOS_WAIT_FOREVER);
-    if (!g_running) break;
-
-    /* 提取空闲区的绝对索引和内存指针 */
-    UInt16 active_tx_idx = Module.rx_empty_idx_queue[Module.rx_q_tail];
-    Module.rx_q_tail = (Module.rx_q_tail + 1) % INDEX_Q_SIZE;
-    char *write_ptr = rx_base + (active_tx_idx * BLOCK_SIZE);
-
-    /* === 空间音效处理：左右声道分离 -> HRIR 卷积 -> 合并（替换原 memcpy 直通） === */
-    process_spatial((short *)read_ptr, (short *)write_ptr);
-    /* =============================================================== */
-
-    /* 3. 双向触发底层硬件中断，通知 Host 认领数据 */
-    /* 告诉 Host：这块录音我已经吸干了，你拿去重新录制 */
-    /* 增加重试和 OS Tick 休眠机制，防止底层 IPC 队列满时死锁霸占 DSP 造成系统瘫痪 */
-    while (Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
-                            (CMD_SERVER_TO_APP_RECORD_DONE << 16) | active_rx_idx,
-                            TRUE) < 0) {
-      Task_sleep(1);
+    while (ring_pop(&ctrl->rec_ready, &active_rx_idx) != 0) {
+      if (!g_running || ctrl->shutdown)
+        return 0;
+      Task_yield();
     }
 
-    /* 告诉 Host：这块播放我已经算好了，你赶紧拿去播放 */
-    /* 增加重试和 OS Tick 休眠机制，防止底层 IPC 队列满时死锁霸占 DSP 造成系统瘫痪 */
-    while (Notify_sendEvent(Module.remoteProcId, Module.lineId, Module.eventId,
-                            (CMD_SERVER_TO_APP_DATA_READY << 16) | active_tx_idx,
-                            TRUE) < 0) {
-      Task_sleep(1);
+    while (ring_pop(&ctrl->play_done, &active_tx_idx) != 0) {
+      if (!g_running || ctrl->shutdown)
+        return 0;
+      Task_yield();
+    }
+
+    read_ptr = tx_base + (active_rx_idx * BLOCK_SIZE_MONO);
+    write_ptr = rx_base + (active_tx_idx * BLOCK_SIZE_STEREO);
+    process_spatial((short *)read_ptr, (short *)write_ptr);
+
+    while (ring_push(&ctrl->rec_done, active_rx_idx) != 0) {
+      if (!g_running || ctrl->shutdown)
+        return 0;
+      Task_yield();
+    }
+    while (ring_push(&ctrl->play_ready, active_tx_idx) != 0) {
+      if (!g_running || ctrl->shutdown)
+        return 0;
+      Task_yield();
     }
   }
 
@@ -304,34 +265,12 @@ Int Server_exec() {
 Void Server_notifyCB(UInt16 procId, UInt16 lineId, UInt32 eventId, UArg arg,
                      UInt32 payload) {
   Server_Module *module = (Server_Module *)arg;
+  (void)procId;
+  (void)lineId;
+  (void)eventId;
 
-  /* 剥离 32位 Payload：高 16 位是指令码，低 16 位是绝对 Index */
-  UInt16 cmd = (payload >> 16) & 0xFFFF;
-  UInt16 index = payload & 0xFFFF;
-
-  if (cmd == CMD_APP_TO_SERVER_DATA_READY) {
-    /* Host 录好了：把 Index 存入队列，释放令牌唤醒 DSP 的 read 逻辑 */
-    module->tx_ready_idx_queue[module->tx_q_head] = index;
-    module->tx_q_head = (module->tx_q_head + 1) % INDEX_Q_SIZE;
-    Semaphore_post(module->full_in);
-    return;
-  } else if (cmd == CMD_APP_TO_SERVER_PLAY_DONE) {
-    /* Host 播完了：把空闲 Index 存入队列，释放令牌唤醒 DSP 的 write 逻辑 */
-    module->rx_empty_idx_queue[module->rx_q_head] = index;
-    module->rx_q_head = (module->rx_q_head + 1) % INDEX_Q_SIZE;
-    Semaphore_post(module->empty_out);
-    return;
-  }
-
-  /* 【极度关键的防死锁机制】：拦截 Host 的关机命令。
-     若此时 DSP 主任务卡在 full_in 或 empty_out 等待数据，如果不手动 post
-     信号量， 主任务将永远无法醒来看到 g_running=0
-     的变化，从而沦为僵尸进程卡死整板！*/
   if (payload == APP_CMD_SHUTDOWN) {
     g_running = 0;
-    Semaphore_post(module->full_in);
-    Semaphore_post(module->empty_out);
-    /* 故意不 return，让该指令继续跌落到 eventQueue 中，供 Server_delete 提取 */
   }
 
   /* 过滤心跳包 */
@@ -377,8 +316,6 @@ Int Server_delete() {
 
   /* 彻底粉碎所有信号量，归还 BIOS 内存 */
   Semaphore_destruct(&Module.eventQueue.semObj);
-  Semaphore_destruct(&Module.full_in_obj);
-  Semaphore_destruct(&Module.empty_out_obj);
 
   return status;
 }
