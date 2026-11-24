@@ -137,6 +137,22 @@ static UInt32 Server_waitForEvent(Event_Queue *eventQueue);
 static Void Server_notifyCB(UInt16 procId, UInt16 lineId, UInt32 eventId,
                             UArg arg, UInt32 payload);
 
+static int Server_wait_buffers(shm_ctrl_t *ctrl) {
+  UInt32 spins = 0;
+  while (g_running && !ctrl->shutdown) {
+    if (!block_ring_empty(&ctrl->tx) && !block_ring_full(&ctrl->rx))
+      return 0;
+
+    if (++spins < POLL_SPIN_LIMIT) {
+      Task_yield();
+    } else {
+      Task_sleep(DSP_POLL_SLEEP_TICKS);
+      spins = 0;
+    }
+  }
+  return -1;
+}
+
 /**
  * @brief Module lifecycle: Called by bootloader (main_dsp.c) during init/exit
  *        (模块生命周期：供主机引导程序在启动和退出时调用)
@@ -222,32 +238,18 @@ Int Server_exec() {
     char *read_ptr;
     char *write_ptr;
 
-    while (ring_pop(&ctrl->rec_ready, &active_rx_idx) != 0) {
-      if (!g_running || ctrl->shutdown)
-        return 0;
-      Task_yield();
-    }
+    if (Server_wait_buffers(ctrl) != 0)
+      break;
 
-    while (ring_pop(&ctrl->play_done, &active_tx_idx) != 0) {
-      if (!g_running || ctrl->shutdown)
-        return 0;
-      Task_yield();
-    }
-
+    active_rx_idx = block_ring_read_slot(&ctrl->tx);
+    active_tx_idx = block_ring_write_slot(&ctrl->rx);
     read_ptr = tx_base + (active_rx_idx * BLOCK_SIZE_MONO);
     write_ptr = rx_base + (active_tx_idx * BLOCK_SIZE_STEREO);
     process_spatial((short *)read_ptr, (short *)write_ptr);
 
-    while (ring_push(&ctrl->rec_done, active_rx_idx) != 0) {
-      if (!g_running || ctrl->shutdown)
-        return 0;
-      Task_yield();
-    }
-    while (ring_push(&ctrl->play_ready, active_tx_idx) != 0) {
-      if (!g_running || ctrl->shutdown)
-        return 0;
-      Task_yield();
-    }
+    /* TX 数据已被读走，RX 结果已经写完。 */
+    block_ring_release(&ctrl->tx);
+    block_ring_publish(&ctrl->rx);
   }
 
   return 0;

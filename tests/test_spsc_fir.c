@@ -44,28 +44,34 @@ static void optimized_fir(const int16_t *x, const short *hflip,
 }
 
 static int test_ring(void) {
-  spsc_ring_t ring;
-  uint32_t value;
-  int i;
-  ring_init(&ring);
+  block_ring_t ring;
+  uint32_t slots[RING_SLOTS];
+  uint32_t index;
+  int cycle, i;
+  block_ring_init(&ring);
 
-  for (i = 0; i < BLOCK_COUNT; i++) {
-    if (ring_push(&ring, (uint32_t)i) != 0)
-      return 1;
-  }
-  for (i = 0; i < BLOCK_COUNT; i++) {
-    if (ring_pop(&ring, &value) != 0 || value != (uint32_t)i)
+  for (cycle = 0; cycle < 3; cycle++) {
+    for (i = 0; i < BLOCK_COUNT; i++) {
+      if (block_ring_full(&ring))
+        return 1;
+      index = block_ring_write_slot(&ring);
+      slots[index] = (uint32_t)(cycle * BLOCK_COUNT + i);
+      block_ring_publish(&ring);
+    }
+    if (!block_ring_full(&ring))
       return 2;
-  }
-  if (ring_pop(&ring, &value) == 0)
-    return 3;
 
-  for (i = 0; i < (int)RING_CAP - 1; i++) {
-    if (ring_push(&ring, (uint32_t)(100 + i)) != 0)
-      return 4;
+    for (i = 0; i < BLOCK_COUNT; i++) {
+      if (block_ring_empty(&ring))
+        return 3;
+      index = block_ring_read_slot(&ring);
+      if (slots[index] != (uint32_t)(cycle * BLOCK_COUNT + i))
+        return 4;
+      block_ring_release(&ring);
+    }
+    if (!block_ring_empty(&ring))
+      return 5;
   }
-  if (ring_push(&ring, 999) == 0)
-    return 5;
   return 0;
 }
 

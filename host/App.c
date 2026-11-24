@@ -62,20 +62,32 @@ static Void App_notifyCB(UInt16 procId, UInt16 lineId, UInt32 eventId, UArg arg,
 void *thread_record(void *arg);
 void *thread_play(void *arg);
 
-static int App_pop_block(spsc_ring_t *ring, UInt32 *index) {
+static int App_wait_tx_space(void) {
+  UInt32 spins = 0;
   while (g_running) {
-    if (ring_pop(ring, index) == 0)
+    if (!block_ring_full(&Module.ctrl->tx))
       return 0;
-    sched_yield();
+    if (++spins < POLL_SPIN_LIMIT) {
+      sched_yield();
+    } else {
+      usleep(HOST_POLL_SLEEP_US);
+      spins = 0;
+    }
   }
   return -1;
 }
 
-static int App_push_block(spsc_ring_t *ring, UInt32 index) {
+static int App_wait_rx_data(void) {
+  UInt32 spins = 0;
   while (g_running) {
-    if (ring_push(ring, index) == 0)
+    if (!block_ring_empty(&Module.ctrl->rx))
       return 0;
-    sched_yield();
+    if (++spins < POLL_SPIN_LIMIT) {
+      sched_yield();
+    } else {
+      usleep(HOST_POLL_SLEEP_US);
+      spins = 0;
+    }
   }
   return -1;
 }
@@ -197,7 +209,6 @@ int setup_alsa(snd_pcm_t **handle, snd_pcm_stream_t stream) {
 Int App_create(UInt16 remoteProcId) {
   Int status;
   IHeap_Handle heap;
-  UInt32 i;
 
   memset(&Module, 0, sizeof(App_Module));
   Module.lineId = SystemCfg_LineId;
@@ -226,16 +237,9 @@ Int App_create(UInt16 remoteProcId) {
   Module.ctrl = (shm_ctrl_t *)Module.bufferPtr;
   Module.audioBase = Module.bufferPtr + SHM_CTRL_SIZE;
 
-  ring_init(&Module.ctrl->rec_ready);
-  ring_init(&Module.ctrl->play_done);
-  ring_init(&Module.ctrl->play_ready);
-  ring_init(&Module.ctrl->rec_done);
+  block_ring_init(&Module.ctrl->tx);
+  block_ring_init(&Module.ctrl->rx);
   Module.ctrl->shutdown = 0;
-
-  for (i = 0; i < BLOCK_COUNT; i++) {
-    ring_push(&Module.ctrl->rec_done, i);
-    ring_push(&Module.ctrl->play_done, i);
-  }
 
   return 0;
 }
@@ -293,7 +297,6 @@ Int App_exec() {
  * @return NULL
  */
 void *thread_record(void *arg) {
-  UInt32 tx_write_idx;
   char *tx_base = Module.audioBase;
   (void)arg;
 
@@ -303,8 +306,10 @@ void *thread_record(void *arg) {
   }
 
   while (g_running) {
-    if (App_pop_block(&Module.ctrl->rec_done, &tx_write_idx) != 0)
+    UInt32 tx_write_idx;
+    if (App_wait_tx_space() != 0)
       break;
+    tx_write_idx = block_ring_write_slot(&Module.ctrl->tx);
 
     /* 防撕裂机制的核心：即使由于抖动导致 ALSA 一次给不出完整的 1024 帧，
        我们也利用 offset 将残余帧强制拼装，坚决不把残缺的碎数据发给 DSP。*/
@@ -335,9 +340,7 @@ void *thread_record(void *arg) {
     if (!g_running)
       break;
 
-    /* 只发布块索引；PCM 数据已经位于共享块中。 */
-    if (App_push_block(&Module.ctrl->rec_ready, tx_write_idx) != 0)
-      break;
+    block_ring_publish(&Module.ctrl->tx);
   }
 
   return NULL;
@@ -360,8 +363,9 @@ void *thread_play(void *arg) {
 
   while (g_running) {
     UInt32 rx_read_idx;
-    if (App_pop_block(&Module.ctrl->play_ready, &rx_read_idx) != 0)
+    if (App_wait_rx_data() != 0)
       break;
+    rx_read_idx = block_ring_read_slot(&Module.ctrl->rx);
 
     /* 同样开启防撕裂拼装写出，保证 1024 帧全部完整塞入扬声器 */
     int frames_left = PERIOD_FRAMES;
@@ -390,9 +394,8 @@ void *thread_play(void *arg) {
     if (!g_running)
       break;
 
-    /* 播放完成，归还输出块所有权。 */
-    if (App_push_block(&Module.ctrl->play_done, rx_read_idx) != 0)
-      break;
+    /* 播放完成，推进 RX.tail，归还该输出块。 */
+    block_ring_release(&Module.ctrl->rx);
   }
 
   return NULL;

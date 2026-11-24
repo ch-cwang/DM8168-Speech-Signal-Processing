@@ -2,7 +2,7 @@
 
 ## 1. 架构概述
 
-系统采用非对称多核（AMP）架构。ARM Cortex-A8 运行 Linux，负责系统调度、ALSA 驱动与生命周期管理；DSP C674x 运行 SYS/BIOS，负责实时空间音效处理。PCM 数据通过 SharedRegion 共享，块索引通过无锁 SPSC 环形队列传递；Notify 只处理启动、握手和关机等控制事件。
+系统采用非对称多核（AMP）架构。ARM Cortex-A8 运行 Linux，负责系统调度、ALSA 驱动与生命周期管理；DSP C674x 运行 SYS/BIOS，负责实时空间音效处理。PCM 数据通过 SharedRegion 共享，TX/RX 各用一组共享 `head/tail` 环同步；Notify 只处理启动、握手和关机等控制事件。
 
 ```
 外部音频编解码器 (ADC/DAC)
@@ -11,12 +11,12 @@
 ARM Cortex-A8 (Linux)
   main_host.c / App.c
   录制线程 · 播放线程
-        │  SharedRegion + SPSC queues
+        │  SharedRegion + TX/RX head/tail
         ▼
 共享内存 SR1
-  SPSC 控制块 · TX 录制区 · RX 播放区
+  TX ring · TX 录制区 · RX ring · RX 播放区
         ▲
-        │  SharedRegion + SPSC queues
+        │  SharedRegion + TX/RX head/tail
 DSP C674x (SYS/BIOS)
   main_dsp.c / Server.c
   无锁消费循环 + Q15 双耳 FIR
@@ -37,7 +37,7 @@ DSP C674x (SYS/BIOS)
 
 ### 2.3 共享内存
 
-在 SharedRegion SR1 中申请“SPSC 控制块 + TX/RX 音频区”。控制块位于区域起始位置，音频区从 `SHM_CTRL_SIZE` 偏移处开始，以保持块地址对齐。
+在 SharedRegion SR1 中申请“控制块 + TX/RX 音频区”。控制块只保存 TX 环和 RX 环的 `head/tail`，音频区从 `SHM_CTRL_SIZE` 偏移处开始。
 
 当前阶段的 HRIR 仍使用工程默认链接位置，不启用 OCMC 或其它冷热分层段。
 
@@ -61,16 +61,14 @@ TX 与 RX 各含 20 个块，通过绝对索引（0～19）在核间传递所有
 
 ## 4. IPC 协议
 
-### 4.1 数据面：SPSC 环形队列
+### 4.1 数据面：TX/RX 共享 head/tail
 
-| 队列 | 生产者 | 消费者 | 含义 |
-|---|---|---|---|
-| `rec_ready` | ARM | DSP | 录音块已写入 |
-| `play_done` | ARM | DSP | 播放块已释放，可复用 |
-| `play_ready` | DSP | ARM | 处理结果已写入 |
-| `rec_done` | DSP | ARM | 录音块已消费，可复用 |
+| 环 | 生产者 | 消费者 | `head` | `tail` |
+|---|---|---|---|---|
+| TX | ARM | DSP | ARM 写入下一录音块 | DSP 消费后归还块 |
+| RX | DSP | ARM | DSP 发布下一输出块 | ARM 播放后归还块 |
 
-每条队列只有一个生产者和一个消费者。生产者先写数据槽，再执行内存屏障并推进 `tail`；消费者读取槽位后推进 `head`。
+`head == tail` 表示空；`head - tail == BLOCK_COUNT` 表示满。数据槽位由 `index % BLOCK_COUNT` 得到。
 
 ### 4.2 控制命令
 
@@ -87,21 +85,20 @@ TX 与 RX 各含 20 个块，通过绝对索引（0～19）在核间传递所有
 
 ## 5. 数据流（约 23.2 ms 周期）
 
-1. ARM 从 `rec_done` 取得空闲录音块，读满 1024 帧后压入 `rec_ready`。
-2. DSP 从 `rec_ready` 取得录音块索引，并从 `play_done` 取得空闲播放块。
-3. DSP 对共享 TX 块执行左右耳 512 阶流式 FIR，把立体声结果写入 RX 块。
-4. DSP 把录音块索引压入 `rec_done`，把播放块索引压入 `play_ready`。
-5. ARM 从 `play_ready` 取得输出块，写入 ALSA，之后把索引压入 `play_done`。
+1. ARM 等待 TX 环非满，把 1024 帧写入 `tx[head]`，执行屏障后推进 `TX.head`。
+2. DSP 等待 TX 非空且 RX 非满，从 `tx[tail]` 读取输入，把结果写入 `rx[head]`。
+3. DSP 完成后推进 `TX.tail` 和 `RX.head`；前者归还输入块，后者发布输出块。
+4. ARM 等待 RX 非空，播放 `rx[tail]`，完成后推进 `RX.tail` 归还输出块。
 
 ## 6. 线程与流控
 
 ARM 端包含三个线程：
 
 - Main 线程：初始化与退出控制。
-- Record 线程：从 `rec_done` 取得录音块，处理后压入 `rec_ready`。
-- Play 线程：从 `play_ready` 取得输出块，播放后压入 `play_done`。
+- Record 线程：等待 TX 非满，写入后推进 `TX.head`。
+- Play 线程：等待 RX 非空，播放后推进 `RX.tail`。
 
-DSP 端无锁消费循环从 `rec_ready`/`play_done` 取索引，处理完成后压入 `rec_done`/`play_ready`。队列满或空时分别让出 CPU，不进入互斥锁临界区。
+DSP 端等待 TX 有数据和 RX 有空位，处理完成后分别推进 `TX.tail`、`RX.head`。等待采用短自旋后休眠：ARM 每轮空闲休眠 50 微秒，DSP 每轮休眠 1 个 BIOS tick。
 
 ## 7. ALSA 流控与抗撕裂
 

@@ -1,13 +1,13 @@
 # 基于 DM8168 的异构多核语音信号处理
 
-基于 TI DM8168（ARM Cortex-A8 + DSP C674x）的双核音频处理系统。ARM 运行 Linux，负责调度、ALSA I/O 和音频块管理；DSP 运行 SYS/BIOS，负责 Q15 空间音效卷积。PCM 数据始终位于 SharedRegion 中，核间通过四条 SPSC 无锁环形队列传递块索引；Notify 只用于启动、握手和关机等控制事件。
+基于 TI DM8168（ARM Cortex-A8 + DSP C674x）的双核音频处理系统。ARM 运行 Linux，负责调度、ALSA I/O 和音频块管理；DSP 运行 SYS/BIOS，负责 Q15 空间音效卷积。PCM 数据始终位于 SharedRegion 中，TX 与 RX 各用一个共享 `head/tail` 环形索引结构同步；Notify 只用于启动、握手和关机等控制事件。
 
 ## 数据流
 
 ```
-采集(ADC) → ARM 录制线程 → 共享内存 TX 区 → rec_ready
-         → DSP 双耳 FIR → 共享内存 RX 区 → play_ready
-         → ARM 播放线程 → 播放(DAC) → play_done
+采集(ADC) → ARM 录制线程 → 共享内存 TX ring → TX.head
+         → DSP 双耳 FIR → 共享内存 RX ring → RX.head
+         → ARM 播放线程 → 播放(DAC) → RX.tail
 ```
 
 ## 系统架构
@@ -22,9 +22,8 @@ ARM Cortex-A8 (Linux)
         │  SharedRegion: PCM blocks + SPSC queues
         ▼
 共享内存 SR1
-  SPSC 控制块
-  TX 录制区（20 × 2 KB）
-  RX 播放区（20 × 4 KB）
+  TX ring head/tail + 20 × 2 KB 录制区
+  RX ring head/tail + 20 × 4 KB 播放区
         ▲
         │  SharedRegion; Notify only for control
 DSP C674x (SYS/BIOS)
@@ -37,9 +36,10 @@ DSP C674x (SYS/BIOS)
 - 音频规格：44.1 kHz，单声道采集、双声道播放，16 位小端（S16_LE），每块 1024 帧。
 - 空间音效：512 阶左右耳 HRIR，Q15 定点、40 位累加、饱和截断。
 - 零拷贝通信：PCM 数据仅在共享内存中传递，核间只传递块索引。
-- 无锁数据面：rec_ready、play_done、play_ready、rec_done 四条 SPSC 环形队列。
+- 无锁数据面：TX、RX 各一个共享 `head/tail` 环；消费者推进 `tail` 即自动归还数据块。
 - 本版本不启用冷热分层：HRIR 仍使用默认链接位置，没有 `.hrir_sram` 或 OCMC 放置。
-- 无锁队列依赖 SR1 当前的无缓存映射和 `volatile` 访问；若改为缓存共享区，必须补上 DSP 侧真实内存屏障。
+- ARM 使用 `__sync_synchronize()`；DSP 侧沿用共享区 no-cache 与 volatile 访问方式。
+- 空闲轮询采用短自旋后休眠：ARM 等待 50 微秒，DSP 等待 1 个 BIOS tick。
 - 双缓冲环形队列：录制与播放各 20 块，缓冲深度共 400 ms，用于吸收 Linux 调度抖动。
 - 抗撕裂拼装：对 ALSA 分段返回的残缺数据按 1024 帧强制拼装，避免音频帧错位。
 - 播放预充水：播放启动阈值设为 3 个周期，避免冷启动爆音与欠载。

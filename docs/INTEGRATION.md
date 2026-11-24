@@ -6,7 +6,7 @@
 
 把第二阶段的「直通拷贝 `memcpy`」替换为「空间音效处理」：ARM 采集单声道 PCM 块，DSP 对同一共享块分别与左/右 HRIR 做流式 FIR，生成交织立体声输出。卷积采用 Q15 定点：Q15 × Q15 → Q30，C674x 的 40 位 `long` 累加，右移 15 位饱和输出。
 
-核间数据面同时改为无锁 SPSC 通信：SharedRegion 起始位置保存四条环形队列，队列只传递 PCM 块索引，不复制块内容。Notify 只用于启动、握手和关机。
+核间数据面使用 TX/RX 两个共享 `head/tail` 环：ARM 生产 TX、DSP 消费 TX；DSP 生产 RX、ARM 消费 RX。消费者推进 `tail` 后自动归还数据块，Notify 只用于启动、握手和关机。
 
 ## 2. 涉及文件
 
@@ -15,7 +15,7 @@
 | `Hrir.h` | `dsp/` | HRIR 系数（L60e250a / R60e250a，Q15，各 512 点） |
 | `Server.c` | `dsp/` | Q15 流式 FIR 与无锁消费循环 |
 | `App.c` | `host/` | ALSA 线程与 SPSC 生产/消费逻辑 |
-| `AppCommon.h` | `shared/` | 队列结构、容量、块索引和控制块布局 |
+| `AppCommon.h` | `shared/` | TX/RX head/tail 结构、容量和控制块布局 |
 | `makefile` | `dsp/` | 增加 `Server.oe674` 对 `Hrir.h` 的依赖（可选） |
 
 ## 3. 集成步骤
@@ -79,7 +79,8 @@ make install    # 生成 install/ 目录
 - **HRIR 翻转一次**：启动时把左右 HRIR 反转到 `hflip_L`/`hflip_R`，热循环全部正向读取，避免逐点反向索引。
 - **Q15 定点**：`Q15 × Q15 = Q30`，使用 C674x 的 40 位 `long` 累加，最后 `>> 15` 并饱和到 16 位。
 - **静态缓冲**：输入滑动窗和左右输出缓冲都使用 `static`，避免占用 SYS/BIOS Task 的 4 KB 栈。
-- **无锁数据面**：`rec_ready`、`play_done`、`play_ready`、`rec_done` 均为 SPSC 环形队列；生产者和消费者分别独占一个索引。
+- **无锁数据面**：TX 与 RX 各有一个共享 `head/tail`；`head` 由生产者推进，`tail` 由消费者推进。
+- **轮询退避**：连续让出 CPU 8 次仍无数据时，ARM 休眠 50 微秒，DSP 休眠 1 个 BIOS tick，避免长期忙等。
 - **分层范围**：当前版本不启用冷热分层，HRIR 保持默认内存位置，没有 `DATA_SECTION` 到 OCMC。
 
 ## 9. 注意事项

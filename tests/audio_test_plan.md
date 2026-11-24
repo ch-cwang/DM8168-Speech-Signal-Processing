@@ -38,7 +38,7 @@
 
 ## 5. 测试脚本
 
-- `run_unit_test.sh`：主机端 SPSC 队列与优化 FIR 逐样本等价性测试。
+- `run_unit_test.sh`：主机端 TX/RX `head/tail` 环与优化 FIR 逐样本等价性测试。
 - `test_case1_basic.sh`
 - `test_case2_stress.sh`
 - `test_case3_ipc_lifecycle.sh`

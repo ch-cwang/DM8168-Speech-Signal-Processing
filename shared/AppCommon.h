@@ -37,22 +37,22 @@
 #define FULL_BUFFER_SIZE            (REC_HALF_SIZE + PLAY_HALF_SIZE)
 
 /*
- * 核间数据流使用四条单生产者-单消费者环形队列。
- * 队列中只传递 PCM 块索引，不复制音频数据。
+ * TX/RX 各使用一个共享 head/tail 环，直接管理对应的 PCM 数据区。
+ * head 由生产者推进，tail 由消费者推进。
  */
-#define RING_CAP 32u
+#define RING_SLOTS BLOCK_COUNT
+#define POLL_SPIN_LIMIT 8u
+#define HOST_POLL_SLEEP_US 50u
+#define DSP_POLL_SLEEP_TICKS 1u
 
 typedef struct {
-  volatile uint32_t head;             /* 消费者更新 */
-  volatile uint32_t tail;             /* 生产者更新 */
-  volatile uint32_t slot[RING_CAP];
-} spsc_ring_t;
+  volatile uint32_t head;
+  volatile uint32_t tail;
+} block_ring_t;
 
 typedef struct {
-  spsc_ring_t rec_ready;              /* ARM -> DSP：录音块就绪 */
-  spsc_ring_t play_done;              /* ARM -> DSP：播放块可复用 */
-  spsc_ring_t play_ready;             /* DSP -> ARM：播放块就绪 */
-  spsc_ring_t rec_done;               /* DSP -> ARM：录音块可复用 */
+  block_ring_t tx;                    /* ARM 生产，DSP 消费 */
+  block_ring_t rx;                    /* DSP 生产，ARM 消费 */
   volatile int32_t shutdown;
 } shm_ctrl_t;
 
@@ -60,8 +60,7 @@ typedef struct {
 #define SHM_CTRL_SIZE ((uint32_t)((sizeof(shm_ctrl_t) + 63u) & ~63u))
 
 /*
- * ARM 侧使用 GCC 的同步屏障。DSP 侧的共享区 SR1 配置为 no-cache，
- * 槽位和索引均为 volatile；当前工具链若提供内存屏障内在函数，可在此替换。
+ * 生产者必须先把数据写完，再发布 head；消费者必须在完成读取后推进 tail。
  */
 #if defined(__arm__)
 #define MEM_BARRIER() __sync_synchronize()
@@ -69,30 +68,39 @@ typedef struct {
 #define MEM_BARRIER() ((void)0)
 #endif
 
-static inline void ring_init(spsc_ring_t *ring) {
+static inline void block_ring_init(block_ring_t *ring) {
   ring->head = 0;
   ring->tail = 0;
 }
 
-static inline int ring_push(spsc_ring_t *ring, uint32_t value) {
-  uint32_t tail = ring->tail;
-  uint32_t next = (tail + 1u) & (RING_CAP - 1u);
-  if (next == ring->head)
-    return -1;
-  ring->slot[tail & (RING_CAP - 1u)] = value;
-  MEM_BARRIER();
-  ring->tail = next;
-  return 0;
+static inline uint32_t block_ring_count(block_ring_t *ring) {
+  return ring->head - ring->tail;
 }
 
-static inline int ring_pop(spsc_ring_t *ring, uint32_t *value) {
-  uint32_t head = ring->head;
-  if (head == ring->tail)
-    return -1;
-  *value = ring->slot[head & (RING_CAP - 1u)];
+static inline int block_ring_empty(block_ring_t *ring) {
+  return ring->head == ring->tail;
+}
+
+static inline int block_ring_full(block_ring_t *ring) {
+  return block_ring_count(ring) >= BLOCK_COUNT;
+}
+
+static inline uint32_t block_ring_write_slot(block_ring_t *ring) {
+  return ring->head % RING_SLOTS;
+}
+
+static inline uint32_t block_ring_read_slot(block_ring_t *ring) {
+  return ring->tail % RING_SLOTS;
+}
+
+static inline void block_ring_publish(block_ring_t *ring) {
   MEM_BARRIER();
-  ring->head = (head + 1u) & (RING_CAP - 1u);
-  return 0;
+  ring->head++;
+}
+
+static inline void block_ring_release(block_ring_t *ring) {
+  MEM_BARRIER();
+  ring->tail++;
 }
 
 #endif /* APPCOMMON_H_ */
