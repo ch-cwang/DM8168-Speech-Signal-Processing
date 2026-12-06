@@ -54,6 +54,14 @@ typedef struct {
   block_ring_t tx;                    /* ARM 生产，DSP 消费 */
   block_ring_t rx;                    /* DSP 生产，ARM 消费 */
   volatile int32_t shutdown;
+  /*
+   * 动态空间音效状态，供 ARM 侧观测和调试。
+   * DSP 在每个音频块开始时更新，不影响 TX/RX 数据布局。
+   */
+  volatile uint32_t motion_block;
+  volatile uint32_t motion_segment;
+  volatile uint32_t motion_weight_a_q15;
+  volatile uint32_t motion_weight_b_q15;
 } shm_ctrl_t;
 
 /* 控制块向前按 64 字节对齐，保证后面的音频块仍有自然对齐。 */

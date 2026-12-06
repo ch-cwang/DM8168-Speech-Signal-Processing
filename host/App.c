@@ -287,6 +287,16 @@ Int App_exec() {
   if (handle_play)
     snd_pcm_close(handle_play);
 
+  /*
+   * DSP 在每个音频块更新动态方向状态。
+   * 退出前打印最终快照，便于确认 DSP 确实执行了运动轨迹，而不是始终停留在 A。
+   */
+  printf("DSP dynamic state: block=%u segment=%u wA_q15=%u wB_q15=%u\n",
+         (unsigned)Module.ctrl->motion_block,
+         (unsigned)Module.ctrl->motion_segment,
+         (unsigned)Module.ctrl->motion_weight_a_q15,
+         (unsigned)Module.ctrl->motion_weight_b_q15);
+
   return 0;
 }
 

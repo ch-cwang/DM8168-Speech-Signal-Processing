@@ -57,6 +57,11 @@ bin/$(PROFILE)/obj/%.oe674: %.c
 	@$(ECHO) "# Making $@ ..."
 	$(CC) $(CPPFLAGS) $(CFLAGS) --output_file=$@ -fc $<
 
+# The DSP makefile does not generate automatic C header dependencies.
+# Rebuild Server.oe674 whenever the HRIR or dynamic-motion tables change.
+bin/$(PROFILE)/obj/Server.oe674: Hrir.h DynamicSpatial.h \
+	L_40e161a.h R_40e161a.h ../shared/AppCommon.h ../shared/SystemCfg.h
+
 configuro/linker.cmd: Dsp.cfg ../shared/config.bld
 	@$(ECHO) "#"
 	@$(ECHO) "# Making $@ ..."

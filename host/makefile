@@ -85,6 +85,9 @@ bin/$(PROFILE)/obj/%.ov5T: %.c
 	@$(ECHO) "# Making $@ ..."
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
 
+# App.ov5T includes the shared-memory protocol and control command fields.
+bin/$(PROFILE)/obj/App.ov5T: ../shared/AppCommon.h ../shared/SystemCfg.h App.h
+
 #  ======== install validation ========
 ifeq (install,$(MAKECMDGOALS))
 ifeq (,$(EXEC_DIR))

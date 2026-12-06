@@ -17,6 +17,9 @@
 #include "../shared/SystemCfg.h"
 #include "Server.h"
 #include "Hrir.h"
+#include "DynamicSpatial.h"
+#include "L_40e161a.h"
+#include "R_40e161a.h"
 
 #define QUEUESIZE 8
 #define HRIR_HIST (HRIR_LEN - 1)
@@ -66,12 +69,39 @@ static short hflip_L[HRIR_LEN];
 #pragma DATA_ALIGN(hflip_R, 8)
 static short hflip_R[HRIR_LEN];
 
+/*
+ * 第二方向使用课件新增的 L/R_40e161a 头文件。
+ * 两套方向都预先翻转到流式卷积所需的顺序。
+ */
+#pragma DATA_ALIGN(hflip_L_B, 8)
+static short hflip_L_B[HRIR_LEN];
+#pragma DATA_ALIGN(hflip_R_B, 8)
+static short hflip_R_B[HRIR_LEN];
+
+/*
+ * 块级混合后的 HRIR。
+ *
+ * 两套现用 HRIR 在全部淡化权重下都落在 int16 范围内，因此最终仍用
+ * short 保存，保持与原固定方向卷积相同的乘加速度。混合函数仍执行饱和，
+ * 以后更换增益更高的 HRIR 时不会发生静默回绕。
+ */
+#pragma DATA_ALIGN(hrirMix_L, 8)
+static short hrirMix_L[HRIR_LEN];
+#pragma DATA_ALIGN(hrirMix_R, 8)
+static short hrirMix_R[HRIR_LEN];
+
 #pragma DATA_ALIGN(out_L, 8)
 static short out_L[PERIOD_FRAMES];
 #pragma DATA_ALIGN(out_R, 8)
 static short out_R[PERIOD_FRAMES];
 
 static int spatial_ready = 0;
+static UInt32 spatial_block_index = 0;
+static UInt32 spatial_segment = 0;
+static UInt32 spatial_weight_a = 32767u;
+static UInt32 spatial_weight_b = 0u;
+static UInt32 last_mix_weight_a = 0xFFFFFFFFu;
+static UInt32 last_mix_weight_b = 0xFFFFFFFFu;
 
 /* C674x 的 long 为 40 位，可安全容纳 512 阶 Q15 乘积累加。 */
 static short sat16(long acc) {
@@ -83,24 +113,119 @@ static short sat16(long acc) {
   return (short)q;
 }
 
+/* 把四舍五入后的 Q15 HRIR 系数饱和到 short，避免头部溢出回绕。 */
+static short sat_q15_coefficient(long q15) {
+  if (q15 > 32767)
+    return 32767;
+  if (q15 < -32768)
+    return -32768;
+  return (short)q15;
+}
+
 static void spatial_init(void) {
   int i;
   for (i = 0; i < HRIR_LEN; i++) {
     hflip_L[i] = hrir_L[HRIR_LEN - 1 - i];
     hflip_R[i] = hrir_R[HRIR_LEN - 1 - i];
+    hflip_L_B[i] = L_40e161a_array[HRIR_LEN - 1 - i];
+    hflip_R_B[i] = R_40e161a_array[HRIR_LEN - 1 - i];
   }
   memset(inbuf, 0, sizeof(inbuf));
+  spatial_block_index = 0;
+  spatial_segment = 0;
+  spatial_weight_a = 32767u;
+  spatial_weight_b = 0u;
+  last_mix_weight_a = 0xFFFFFFFFu;
+  last_mix_weight_b = 0xFFFFFFFFu;
   spatial_ready = 1;
+}
+
+/*
+ * 根据当前 DSP 已处理块数选择动态方向权重。
+ *
+ * 时间轴由 DSP 音频块计数决定，不使用 ARM 的系统时钟，因此方向变化与
+ * PCM 块始终同步。一个块内权重保持不变，权重只在块边界更新。
+ */
+static void spatial_update_weights(void) {
+  UInt32 pos = spatial_block_index % SPATIAL_CYCLE_BLOCKS;
+  UInt32 step;
+
+  if (pos < SPATIAL_HOLD_BLOCKS) {
+    /* 阶段 0：停留在方向 A。 */
+    spatial_segment = 0;
+    spatial_weight_a = 32767u;
+    spatial_weight_b = 0u;
+  }
+  else if (pos < SPATIAL_HOLD_BLOCKS + SPATIAL_FADE_BLOCKS) {
+    /* 阶段 1：A -> B，权重从 A 主导渐变到 B 主导。 */
+    spatial_segment = 1;
+    step = pos - SPATIAL_HOLD_BLOCKS;
+    spatial_weight_a = (UInt32)spatialFadeA[step];
+    spatial_weight_b = (UInt32)spatialFadeB[step];
+  }
+  else if (pos < 2u * SPATIAL_HOLD_BLOCKS + SPATIAL_FADE_BLOCKS) {
+    /* 阶段 2：停留在方向 B。 */
+    spatial_segment = 2;
+    spatial_weight_a = 0u;
+    spatial_weight_b = 32767u;
+  }
+  else {
+    /* 阶段 3：B -> A，反向使用同一张等功率表。 */
+    spatial_segment = 3;
+    step = pos - (2u * SPATIAL_HOLD_BLOCKS + SPATIAL_FADE_BLOCKS);
+    spatial_weight_a = (UInt32)spatialFadeB[step];
+    spatial_weight_b = (UInt32)spatialFadeA[step];
+  }
+}
+
+/*
+ * 将两方向 HRIR 按当前 Q15 权重合并：
+ *
+ *   hMix = (wA*hA + wB*hB) >> 15
+ *
+ * 因为卷积是线性运算，这与先分别卷积、再对两路输出做交叉淡化等价，
+ * 但只进行一次双耳卷积，适合 DSP 实时预算。
+ */
+static void spatial_update_hrir_mix(void) {
+  int i;
+
+  if ((spatial_weight_a == last_mix_weight_a) &&
+      (spatial_weight_b == last_mix_weight_b)) {
+    return;
+  }
+
+  for (i = 0; i < HRIR_LEN; i++) {
+    long accL = (long)spatial_weight_a * (long)hflip_L[i] +
+                (long)spatial_weight_b * (long)hflip_L_B[i];
+    long accR = (long)spatial_weight_a * (long)hflip_R[i] +
+                (long)spatial_weight_b * (long)hflip_R_B[i];
+
+    hrirMix_L[i] = sat_q15_coefficient((accL + 16384L) >> 15);
+    hrirMix_R[i] = sat_q15_coefficient((accR + 16384L) >> 15);
+  }
+
+  last_mix_weight_a = spatial_weight_a;
+  last_mix_weight_b = spatial_weight_b;
 }
 
 /*
  * 单声道输入分别与左右耳 HRIR 做流式卷积，并输出交织立体声。
  */
-static void process_spatial(const short *in, short *out) {
+static void process_spatial(const short *in, short *out, shm_ctrl_t *ctrl) {
   int j, i;
 
   if (!spatial_ready)
     spatial_init();
+
+  /* 权重只在块边界更新；同一块内使用固定 HRIR 完成卷积。 */
+  spatial_update_weights();
+  spatial_update_hrir_mix();
+
+  /* 将当前方向阶段和 Q15 权重发布到共享控制块，便于 ARM 观测。 */
+  ctrl->motion_block = spatial_block_index;
+  ctrl->motion_segment = spatial_segment;
+  ctrl->motion_weight_a_q15 = spatial_weight_a;
+  ctrl->motion_weight_b_q15 = spatial_weight_b;
 
   memcpy(&inbuf[HRIR_HIST], in, PERIOD_FRAMES * sizeof(short));
 
@@ -114,8 +239,8 @@ static void process_spatial(const short *in, short *out) {
 #pragma UNROLL(4)
     for (i = 0; i < HRIR_LEN; i++) {
       int x = (int)inbuf[j + i];
-      accL += x * (int)hflip_L[i];
-      accR += x * (int)hflip_R[i];
+      accL += (long)x * (long)hrirMix_L[i];
+      accR += (long)x * (long)hrirMix_R[i];
     }
 
     out_L[j] = sat16(accL);
@@ -129,6 +254,12 @@ static void process_spatial(const short *in, short *out) {
 
   /* 固化本块末尾，作为下一块的历史。 */
   memcpy(inbuf, &inbuf[PERIOD_FRAMES], HRIR_HIST * sizeof(short));
+
+  /*
+   * 处理完当前块后推进运动时间轴。
+   * 因此每次方向变化都严格发生在下一个完整音频块的开始处。
+   */
+  spatial_block_index++;
 }
 
 /* ============================================================================= */
@@ -245,7 +376,7 @@ Int Server_exec() {
     active_tx_idx = block_ring_write_slot(&ctrl->rx);
     read_ptr = tx_base + (active_rx_idx * BLOCK_SIZE_MONO);
     write_ptr = rx_base + (active_tx_idx * BLOCK_SIZE_STEREO);
-    process_spatial((short *)read_ptr, (short *)write_ptr);
+    process_spatial((short *)read_ptr, (short *)write_ptr, ctrl);
 
     /* TX 数据已被读走，RX 结果已经写完。 */
     block_ring_release(&ctrl->tx);
