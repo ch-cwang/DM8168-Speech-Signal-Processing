@@ -1,0 +1,22 @@
+# RPE build outputs and generated configuration
+bin/
+lib/
+configuro/
+
+# TI and host object/output files
+*.obj
+*.oe674
+*.ov5T
+*.ae674
+*.av5T
+*.xe674
+*.xv5T
+*.map
+*.dep
+*.P
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*~
