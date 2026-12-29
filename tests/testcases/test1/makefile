@@ -26,7 +26,7 @@ COMP_LIST_c6xdsp =
 # Common source files and CFLAGS across all platforms and cores
 SRCS_COMMON =
 
-SRCS_a8host = test1.c sysinit_hlos.c
+SRCS_a8host = test1.c sysinit_hlos.c waveform_shm.c waveform_udp.c
 
 # Core/SoC/platform specific source files and CFLAGS
 # Example: 

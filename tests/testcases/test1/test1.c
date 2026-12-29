@@ -31,6 +31,8 @@
 #include "ti/rpe.h"
 #include "system_init.h"
 #include "block_ring.h"
+#include "waveform_shm.h"
+#include "waveform_udp.h"
 
 #define PERIOD_FRAMES     1024
 #define REC_FRAME_BYTES   2      /* 单声道 16bit */
@@ -38,7 +40,13 @@
 #define REC_BLOCK_BYTES   (PERIOD_FRAMES * REC_FRAME_BYTES)
 #define PLAY_BLOCK_BYTES  (PERIOD_FRAMES * PLAY_FRAME_BYTES)
 
+#if PERIOD_FRAMES != WAVEFORM_FRAMES
+#error "The waveform format must match the audio block size"
+#endif
+
 static volatile int g_running = 1;
+static WaveformWriter waveform_writer = { -1, NULL };
+static int waveform_udp_fd = -1;
 
 static snd_pcm_t *handle_cap = NULL;
 static snd_pcm_t *handle_play = NULL;
@@ -247,6 +255,14 @@ static void *thread_process(void *arg)
         memcpy(rx_pool[rx_idx], rpeOutBuf, PLAY_BLOCK_BYTES);
         block_ring_release(&tx_ring);
         block_ring_publish(&rx_ring);
+        /* The RPE buffers are still owned by this thread. The playback
+         * thread can consume its published block while we copy a snapshot. */
+        if (waveform_udp_fd >= 0)
+            waveform_udp_send(waveform_udp_fd, (uint32_t)processCallCount,
+                              (const int16_t *)rpeInBuf, (const int16_t *)rpeOutBuf);
+        else if (waveform_writer.ring != NULL)
+            waveform_push(waveform_writer.ring, (uint32_t)processCallCount,
+                          rpeInBuf, rpeOutBuf);
     }
 
     return NULL;
@@ -399,6 +415,7 @@ int main(int argc, char **argv)
     pthread_t tid_process;
     pthread_t tid_play;
     int32_t status;
+    const char *waveform_host = getenv("DM8168_WAVEFORM_HOST");
 
     (void)argc;
     (void)argv;
@@ -440,6 +457,15 @@ int main(int argc, char **argv)
         return -1;
     }
 
+    if (waveform_host != NULL && *waveform_host != '\0') {
+        waveform_udp_fd = waveform_udp_open(waveform_host);
+        if (waveform_udp_fd < 0)
+            fprintf(stderr, "Waveform UDP unavailable; continuing audio playback.\n");
+        else
+            printf("Waveform UDP destination: %s:%d\n", waveform_host, WAVEFORM_PORT);
+    } else if (!waveform_open_writer(&waveform_writer, WAVEFORM_NAME))
+        fprintf(stderr, "Waveform sharing unavailable; continuing audio playback.\n");
+
     pthread_create(&tid_record, NULL, thread_record, NULL);
     pthread_create(&tid_process, NULL, thread_process, NULL);
     pthread_create(&tid_play, NULL, thread_play, NULL);
@@ -456,6 +482,10 @@ int main(int argc, char **argv)
     pthread_join(tid_record, NULL);
     pthread_join(tid_process, NULL);
     pthread_join(tid_play, NULL);
+
+    waveform_close_writer(&waveform_writer, WAVEFORM_NAME);
+    if (waveform_udp_fd >= 0)
+        close(waveform_udp_fd);
 
     if (handle_cap != NULL)
         snd_pcm_close(handle_cap);
